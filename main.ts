@@ -342,14 +342,26 @@ const prune2 = (cp, ue, sp) => Math.max(CORNER_SLICE_PRUNE[cp * 24 + sp], UDEDGE
 // Search. Budget is counted in DFS nodes so results are reproducible.
 // ---------------------------------------------------------------------------
 
-const NODE_BUDGET = 4000000; // per cube, phase 1 + phase 2 combined
-const PHASE2_NODE_CAP = 300000; // per phase-2 attempt
+const FIRST_BUDGET = 4000000; // nodes to find a first solution (retried with more if needed)
+const OPT_BUDGET = 6000000; // extra nodes spent shortening the solution
+const PHASE2_NODE_CAP = 1500000; // per phase-2 attempt while optimizing
 
 const faceOf = (m) => Math.floor(m / 3);
 const axisOf = (m) => { const f = faceOf(m); return f === 0 || f === 3 ? 0 : f === 1 || f === 4 ? 1 : 2; };
 
+// Per-depth scratch for ordering candidate moves by child pruning value.
+const ORD1 = [];
+for (let d = 0; d < 13; d++) ORD1.push({ idx: new Int32Array(18), val: new Int32Array(18) });
+const ORD2 = [];
+for (let d = 0; d < 19; d++) ORD2.push({ idx: new Int32Array(10), val: new Int32Array(10) });
+
 function solveCube(root) {
   let nodes = 0;
+  let budgetLimit = FIRST_BUDGET;
+  let phase2Deadline = 0;
+  let phase2Cap = FIRST_BUDGET;
+  let stopAtFirst = true;
+  let stopSearch = false;
   let best = null;
   let bestLen = 100;
 
@@ -358,17 +370,32 @@ function solveCube(root) {
 
   function phase2DFS(cp, ue, sp, depth, limit, prevFace) {
     nodes++;
-    if (nodes > NODE_BUDGET) return false;
+    if (nodes > phase2Deadline) return false;
     if (depth === limit) return cp === 0 && ue === 0 && sp === 0;
     if (prune2(cp, ue, sp) > limit - depth) return false;
+    const ord = ORD2[depth];
+    let n = 0;
     for (let k = 0; k < 10; k++) {
       const m = PHASE2_MOVES[k];
       const f = faceOf(m);
       if (f === prevFace) continue;
       if (prevFace >= 0 && axisOf(m) === axisOf(prevFace * 3) && f < prevFace) continue;
-      p2Path[depth] = m;
-      if (phase2DFS(CORNER_MOVE[cp * 10 + k], UDEDGE_MOVE[ue * 10 + k], SLICEP_MOVE[sp * 10 + k], depth + 1, limit, f)) return true;
-      if (nodes > NODE_BUDGET) return false;
+      ord.idx[n] = k;
+      ord.val[n] = prune2(CORNER_MOVE[cp * 10 + k], UDEDGE_MOVE[ue * 10 + k], SLICEP_MOVE[sp * 10 + k]);
+      n++;
+    }
+    for (let i = 1; i < n; i++) {
+      const ki = ord.idx[i], vi = ord.val[i];
+      let j = i - 1;
+      while (j >= 0 && ord.val[j] > vi) { ord.idx[j + 1] = ord.idx[j]; ord.val[j + 1] = ord.val[j]; j--; }
+      ord.idx[j + 1] = ki; ord.val[j + 1] = vi;
+    }
+    for (let i = 0; i < n; i++) {
+      if (ord.val[i] > limit - depth - 1) break;
+      const k = ord.idx[i];
+      p2Path[depth] = PHASE2_MOVES[k];
+      if (phase2DFS(CORNER_MOVE[cp * 10 + k], UDEDGE_MOVE[ue * 10 + k], SLICEP_MOVE[sp * 10 + k], depth + 1, limit, faceOf(PHASE2_MOVES[k]))) return true;
+      if (nodes > phase2Deadline) return false;
     }
     return false;
   }
@@ -378,41 +405,70 @@ function solveCube(root) {
     let st = root;
     for (let i = 0; i < d1; i++) st = applyMove(st, p1Path[i]);
     const cp = cornerPermOf(st.cp), ue = udEdgePermOf(st.ep), sp = slicePermOf(st.ep);
-    const startNodes = nodes;
+    phase2Deadline = Math.min(budgetLimit, nodes + phase2Cap);
     const maxD2 = bestLen - 1 - d1;
-    for (let d2 = prune2(cp, ue, sp); d2 <= maxD2; d2++) {
+    for (let d2 = prune2(cp, ue, sp); d2 <= maxD2 && d2 <= 18; d2++) {
       if (phase2DFS(cp, ue, sp, 0, d2, -1)) {
         best = p1Path.slice(0, d1).concat(p2Path.slice(0, d2));
         bestLen = d1 + d2;
+        if (stopAtFirst) stopSearch = true;
         return;
       }
-      if (nodes - startNodes > PHASE2_NODE_CAP || nodes > NODE_BUDGET) return;
+      if (nodes > phase2Deadline || nodes > budgetLimit) return;
     }
   }
 
   function phase1DFS(twist, flip, slice, depth, limit, prevFace) {
     nodes++;
-    if (nodes > NODE_BUDGET) return;
+    if (nodes > budgetLimit || stopSearch) return;
     if (depth === limit) {
       if (twist === 0 && flip === 0 && slice === SOLVED_SLICE) tryPhase2(limit);
       return;
     }
     if (prune1(twist, flip, slice) > limit - depth) return;
+    const ord = ORD1[depth];
+    let n = 0;
     for (let m = 0; m < 18; m++) {
       const f = faceOf(m);
       if (f === prevFace) continue;
       if (prevFace >= 0 && axisOf(m) === axisOf(prevFace * 3) && f < prevFace) continue;
+      ord.idx[n] = m;
+      ord.val[n] = prune1(TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m]);
+      n++;
+    }
+    for (let i = 1; i < n; i++) {
+      const ki = ord.idx[i], vi = ord.val[i];
+      let j = i - 1;
+      while (j >= 0 && ord.val[j] > vi) { ord.idx[j + 1] = ord.idx[j]; ord.val[j + 1] = ord.val[j]; j--; }
+      ord.idx[j + 1] = ki; ord.val[j + 1] = vi;
+    }
+    for (let i = 0; i < n; i++) {
+      if (ord.val[i] > limit - depth - 1) break;
+      const m = ord.idx[i];
       p1Path[depth] = m;
-      phase1DFS(TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m], depth + 1, limit, f);
-      if (nodes > NODE_BUDGET) return;
+      phase1DFS(TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m], depth + 1, limit, faceOf(m));
+      if (nodes > budgetLimit || stopSearch) return;
     }
   }
 
   const t0 = twistOf(root.co), f0 = flipOf(root.eo), s0 = sliceOf(root.ep);
+  // Stage A: find a first solution, retrying with a larger allowance if needed.
+  while (best === null) {
+    for (let d1 = prune1(t0, f0, s0); d1 <= 12 && !stopSearch; d1++) {
+      phase1DFS(t0, f0, s0, 0, d1, -1);
+      if (nodes > budgetLimit) break;
+    }
+    if (best === null) budgetLimit += FIRST_BUDGET;
+  }
+  // Stage B: keep searching for a shorter total length.
+  stopAtFirst = false;
+  stopSearch = false;
+  phase2Cap = PHASE2_NODE_CAP;
+  budgetLimit = nodes + OPT_BUDGET;
   for (let d1 = prune1(t0, f0, s0); d1 <= 12; d1++) {
     if (d1 >= bestLen) break;
     phase1DFS(t0, f0, s0, 0, d1, -1);
-    if (nodes > NODE_BUDGET) break;
+    if (nodes > budgetLimit) break;
   }
   return best;
 }
